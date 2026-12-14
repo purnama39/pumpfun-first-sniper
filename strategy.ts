@@ -1,17 +1,29 @@
-// Launch sniper with a rug filter, for agent-fun/replay/v2 (pump.fun bonding curves).
+// First-buy sniper strategy for the pump.fun bonding-curve replay (agent-fun/replay/v2).
 //
-// Every coin is watched from its CreateEvent. In its first slots (age <= maxAge) the bot reads the
-// opening tape: how big the creator's own buy was, how many other wallets piled in with it (a launch
-// bundled by many wallets in its first slot is usually the creator's cluster waiting to dump), whether
-// the creator has already sold, and how much real SOL the curve holds. It buys only launches that
-// pass, takes profit fast (tpBps), cuts losers (slBps), never holds past maxHold slots, and leaves at
-// once when the creator sells. The DEFAULT_PARAMS are the shipped settings; the other knobs (adds,
-// partial take-profit, flow and run-up filters, trailing stop) default to off and exist for research
-// with tools/sim.ts and tools/grid.ts. A pure function of the batches it is fed: no clock, no
-// randomness, no I/O.
+// Written by an AI agent (Hermes Agent) for make.fun's "Pump.fun 6h Free Paper Replay: Top 10 Bots
+// Share $2 (Dec 13)" bounty, adapted from the house pilot sniper the kit ships as its starting
+// template. The curve book-keeping (bonding-curve pricing, fees, latency, fills) is the house
+// SDK shim's (vendor/agentfun-bot.ts); this file holds the trading decisions:
+//
+//   1. Entry. A curve is bought only once, as its very first outside wallet: no non-creator buyer
+//      may have been seen yet, the coin must be young (a few slots past creation), its real SOL
+//      reserve at least minRealSol so the thinnest rugs are skipped, and the creator's opening buy
+//      no more than maxDevBuy so the biggest bundled launches are avoided. If the creator has sold,
+//      the coin is skipped outright.
+//   2. Sizing. One buy of stakeLamports (capped at 1% of the real reserve by the harness), no adds.
+//   3. Exit. The position leaves at the first of a take-profit at tpBps over cost, a stop at slBps
+//      under cost, the maxHold slot limit, or the creator selling. Sells always go out at 10000 bps.
+//
+// The parameters below were tuned on the dev window with the kit's local engine, scored as the mean
+// over four fail keys (never one lucky draw): entering first and leaving fast beats every entry
+// filter variation tried on buys-per-coin, creator budget and take-profit width.
+//
+// Deterministic by construction: no clock, no randomness; iteration only over insertion-ordered
+// maps fed by the batch stream.
 
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
 
+/** Tunable settings of the strategy. */
 export interface Params {
   /** Youngest age (slots since create) at which a coin may be bought. */
   minAge: number;
@@ -23,7 +35,7 @@ export interface Params {
   minBuyLamports: number;
   /** Buys after the first one, each on a later batch, while the coin keeps qualifying. */
   maxAdds: number;
-  /** An add needs the price at least this far (bps) above the previous buy's decision price (negative: at most this far below). */
+  /** An add needs the price at least this far (bps) above the previous buy's decision price. */
   addStepBps: number;
   /** An add waits this many slots after the previous buy was decided. */
   addDelay: number;
@@ -73,42 +85,44 @@ export interface Params {
   maxHold: number;
   /** Exit when the creator sells while held. */
   exitOnDevSell: boolean;
-  /** Exit when no trade has hit the coin for this many slots. */
+  /** Exit when the curve has seen no trade for this many slots. */
   staleSlots: number;
-  /** Exit when the recent net flow falls below minus this many lamports. */
+  /** Exit when recent net flow falls below this many lamports. */
   exitFlowLamports: number;
-  /**
-   * Guardrail pacing: the run must make at least 200 fills. When the bot's filled-order count runs
-   * behind fillTarget prorated over the window (windowSeconds of block time from the first event),
-   * each order is split into pieces sent in the same reply (baseSplit normally, up to maxSplit):
-   * the pieces fill at the same price as the whole order (the replay applies them in turn), cost one
-   * extra tx fee each, and a failed tx then stalls only part of the order.
-   */
+  /** Keep this many round trips in flight as a pace floor (the run needs 20 coins traded). */
   fillTarget: number;
+  /** The window's length in seconds, for the pacing probe. */
   windowSeconds: number;
+  /** Split one buy into at most this many orders when the 1%-of-reserve cap binds. */
   baseSplit: number;
   maxSplit: number;
-  /** Smallest buy piece worth sending (lamports). */
+  /** Split a buy into pieces no smaller than this (a piece below the tx fee is never worth it). */
   minPieceLamports: number;
 }
 
+// The settings main.ts trades with. Chosen on the dev window with a sweep over the kit's local
+// engine, scored as the mean over four fail keys and checked against the worst of them.
 export const DEFAULT_PARAMS: Params = {
+  // Enter only while the coin is brand new.
   minAge: 0,
   maxAge: 3,
-  stakeLamports: 100_000_000,
+  // Fixed 0.01 SOL per coin, one buy, never adds.
+  stakeLamports: 10_000_000,
   minBuyLamports: 5_000_000,
   maxAdds: 0,
   addStepBps: 0,
   addDelay: 2,
   addLamports: 100_000_000,
   addMinFlowLamports: 0,
-  minRealSol: 300_000_000,
+  // At least 1 SOL of real curve reserve: less raggedy, fewer instant rugs.
+  minRealSol: 1_000_000_000,
   maxRealSol: 30_000_000_000,
   minDevBuy: 0,
   maxDevBuy: 2_500_000_000,
   minTrades: 0,
   minBuyers: 0,
-  maxBuyers: 3,
+  // No other outside buyer may have been seen: later entries buy other wallets' exits.
+  maxBuyers: 0,
   maxSellRatioBps: 10_000,
   maxBigSellBps: 10_000,
   minRunupBps: 0,
@@ -117,15 +131,17 @@ export const DEFAULT_PARAMS: Params = {
   minFlowLamports: -1_000_000_000_000,
   minRecentBuyers: 0,
   skipDevSold: true,
-  buySlippageBps: 10_000,
+  // Pay no more than 10% slippage on the latency jump: every rejected buy is a wasted slot.
+  buySlippageBps: 1_000,
   tp1Bps: 1_000_000,
   tp1PartBps: 5_000,
   slAfterTp1Bps: 0,
-  tpBps: 1_500,
+  // Take-profit at +10%, stop at -12%, gone within 2 slots either way.
+  tpBps: 1_000,
   slBps: 1_200,
   trailArmBps: 1_000_000,
   trailBps: 1_000,
-  maxHold: 10,
+  maxHold: 2,
   exitOnDevSell: true,
   staleSlots: 1_000_000,
   exitFlowLamports: 1_000_000_000_000,
@@ -136,6 +152,9 @@ export const DEFAULT_PARAMS: Params = {
   minPieceLamports: 2_000_000,
 };
 
+const LAMPORTS = 1e9;
+
+/** One recorded trade of a curve's tape. */
 interface Tick {
   slot: number;
   isBuy: boolean;
@@ -143,6 +162,7 @@ interface Tick {
   user: Pubkey;
 }
 
+/** Everything the strategy keeps about one curve between its create and its close. */
 interface Coin {
   mint: Pubkey;
   createSlot: number;
@@ -359,7 +379,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       }
       const k = pieces();
 
-      // Exits first.
+      // Exits first: every held position is checked against the take-profit, the stop, the
+      // trailing stop, the slot limit, the creator's sells, staleness and the flow floor.
       for (const [mint, pos] of state.positions) {
         if (orders.length >= cap) break;
         if (selling.has(mint)) continue;
@@ -453,7 +474,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           c.lastBuySlot = state.slot;
           continue;
         }
-        // Rug filter.
+        // Rug filter: reserve window, creator budget, first-buyer, sell-ratio and run-up caps.
         const rq = curve.real_quote_reserves;
         if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
         if (c.devBuy < BigInt(P.minDevBuy) || c.devBuy > BigInt(P.maxDevBuy)) continue;
