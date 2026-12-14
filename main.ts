@@ -9,8 +9,8 @@
 //
 // Deterministic by construction: no clock, no randomness.
 
-import { runBot } from './vendor/agentfun-bot.ts';
-import { createStrategy, DEFAULT_PARAMS, type Params } from './strategy.ts';
+import { runBot } from './vendor/vendor/agentfun-bot.ts';
+import { createStrategy, DEFAULT_PARAMS, type Params } from './vendor/strategy.ts';
 
 /** My sweep-tuned settings (dev window, mean over 4 fail keys). */
 export const MY_PARAMS: Params = {
