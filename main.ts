@@ -22,7 +22,7 @@ export const MY_PARAMS: Params = {
   // Pay no more than 10% slippage on the latency jump.
   buySlippageBps: 1_000,
   // Modest creator budget: skip the biggest bundled dev buys.
-  maxDevBuy: 1_000_000_000,
+  maxDevBuy: 2_500_000_000,
   // Fixed 0.01 SOL per coin, one buy, in and out within 2 slots at the first take-profit.
   stakeLamports: 10_000_000,
   minBuyLamports: 5_000_000,
